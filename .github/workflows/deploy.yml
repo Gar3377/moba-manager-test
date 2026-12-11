@@ -1,0 +1,89 @@
+name: Deploy release.zip
+on:
+  push:
+    branches: [main]
+    paths: [release.zip]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'ใช้ทดสอบใน repo ทดสอบเท่านั้น'
+        type: choice
+        default: none
+        options: [none, fail_validation, fail_before_deploy, short_timeout]
+env:
+  MODE: ${{ inputs.mode || vars.DF_MODE || 'none' }}
+permissions:
+  contents: read
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Validate release.zip
+        run: |
+          cat > "$RUNNER_TEMP/validate.py" <<'PY'
+          import hashlib, json, os, re, stat, sys, zipfile
+          def fail(msg):
+              print('::error::' + msg); sys.exit(1)
+          src, out = sys.argv[1], sys.argv[2]
+          if os.environ.get('MODE') == 'fail_validation': fail('DF04: บังคับให้ Validation ล้มเหลว')
+          print('SHA-256 release.zip', hashlib.sha256(open(src, 'rb').read()).hexdigest())
+          try:
+              z = zipfile.ZipFile(src)
+              bad = z.testzip()
+          except Exception as e:
+              fail(f'แตก {src} ไม่ได้: {e}')
+          if bad: fail('ไฟล์เสียใน ZIP: ' + bad)
+          infos = [i for i in z.infolist() if not i.is_dir()]
+          names = [i.filename for i in infos]
+          if len(names) != len(set(names)): fail('มีชื่อไฟล์ซ้ำใน ZIP')
+          for i in infos:
+              p = i.filename
+              if p.startswith('/') or '..' in p.split('/') or '\\' in p or stat.S_ISLNK(i.external_attr >> 16):
+                  fail('path ไม่อนุญาต: ' + p)
+          for need in ('index.html', 'tests.html', 'version.json'):
+              if need not in names:
+                  found = [n for n in names if n.endswith('/' + need)]
+                  fail(f'ไม่มี {need} ที่รากของ ZIP' + (f' (พบที่ {found})' if found else ''))
+          try:
+              m = json.loads(z.read('version.json'))
+              version, files = m['version'], dict(m['files'])
+          except Exception as e:
+              fail(f'version.json ผิดรูปแบบ: {e}')
+          missing = sorted(set(files) - set(names))
+          extra = sorted(set(names) - set(files) - {'version.json'})
+          if not files or missing or extra: fail(f'ไฟล์ไม่ตรง Manifest ขาด {missing} เกิน {extra}')
+          for p, h in files.items():
+              if hashlib.sha256(z.read(p)).hexdigest() != h: fail('SHA-256 ไม่ตรง: ' + p)
+          found = re.search(r"APP_VERSION = '([^']+)'", z.read('js/version.js').decode()) if 'js/version.js' in files else None
+          if not found or found[1] != version: fail('เลขรุ่นใน js/version.js ไม่ตรง version.json')
+          z.extractall(out)
+          print(f'ตรวจผ่าน รุ่น {version} ({len(files)} ไฟล์)')
+          with open(os.environ.get('GITHUB_STEP_SUMMARY', os.devnull), 'a') as s:
+              s.write(f'ตรวจผ่าน รุ่น {version}\n')
+          PY
+          python3 "$RUNNER_TEMP/validate.py" release.zip "$RUNNER_TEMP/site"
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/site
+  deploy:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: DF05a
+        if: env.MODE == 'fail_before_deploy'
+        run: echo "::error::DF05(ก) บังคับ Error ก่อนเรียก Deploy" && exit 1
+      - id: deployment
+        uses: actions/deploy-pages@v4
+        with:
+          timeout: ${{ env.MODE == 'short_timeout' && '1000' || '600000' }}
+          
